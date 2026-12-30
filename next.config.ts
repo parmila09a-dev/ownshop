@@ -1,14 +1,8 @@
-import withSerwistInit from "@serwist/next";
 import type { NextConfig } from "next";
 
-const withSerwist = withSerwistInit({
-  swSrc: "src/app/sw.ts",
-  swDest: "public/sw.js",
-  // disable: process.env.NODE_ENV === "development", // Temporarily enabled for local testing
-});
-
 const nextConfig: NextConfig = {
-  allowedDevOrigins: ['10.32.70.235'],
+  // Lets the dev server be opened as 127.0.0.1 or from a phone on the LAN.
+  allowedDevOrigins: ["127.0.0.1", "192.168.*.*"],
 };
 
-export default withSerwist(nextConfig);
+export default nextConfig;

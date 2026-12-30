@@ -1,139 +1,130 @@
-'use client';
+import { requireFeature } from "@/lib/feature-gate";
+import Link from "next/link";
+import { requireShop } from "@/lib/auth";
+import { resolveRange } from "@/lib/dates";
+import { formatMoney, formatPercent, formatQty } from "@/lib/money";
+import { dailySeries, expenseBreakdown, summary, topProducts } from "@/lib/reports";
+import { PageBody, PageHeader } from "@/components/shell/PageHeader";
+import { RangeTabs } from "@/components/RangeTabs";
+import { SalesChart } from "@/components/charts/SalesChart";
+import { BarList } from "@/components/charts/BarList";
+import { Delta } from "@/components/StatTile";
+import { Card, CardHeader, cx } from "@/components/ui";
 
-import { useState, useEffect } from 'react';
-import { BarChart3, TrendingUp, IndianRupee } from 'lucide-react';
-import { motion } from 'framer-motion';
+export const metadata = { title: "Profit report" };
 
-type ReportData = {
-  rangeSales: number;
-  rangePurchase: number;
-  rangeProfit: number;
-  customerDue: number;
-  supplierDue: number;
-  currentCash: number;
-};
+export default async function ReportsPage({ searchParams }: PageProps<"/reports">) {
+  requireFeature("reports");
+  const { shop } = await requireShop("reports.view");
+  const sp = await searchParams;
+  const tz = shop.timezone;
+  const range = resolveRange(tz, typeof sp.range === "string" ? sp.range : undefined, undefined, "month");
+  const span = range.to.getTime() - range.from.getTime();
+  const prevRange = { from: new Date(range.from.getTime() - span), to: range.from };
 
-function isReportData(value: unknown): value is ReportData {
-  return typeof value === 'object' && value !== null &&
-    ['rangeSales', 'rangePurchase', 'rangeProfit', 'customerDue', 'supplierDue', 'currentCash']
-      .every((key) => typeof (value as Record<string, unknown>)[key] === 'number');
-}
+  const [s, prev, series, byRevenue, byProfit, expenses] = await Promise.all([
+    summary(shop.id, range),
+    summary(shop.id, prevRange),
+    dailySeries(shop.id, tz, range),
+    topProducts(shop.id, range, "revenue", 8),
+    topProducts(shop.id, range, "profit", 8),
+    expenseBreakdown(shop.id, range),
+  ]);
+  const m = (v: number) => formatMoney(v);
 
-export default function Reports() {
-  const [data, setData] = useState<ReportData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [range, setRange] = useState('today');
-
-  useEffect(() => {
-    const loadReport = async () => {
-      setLoading(true);
-      try {
-        const response = await fetch(`/api/reports?range=${range}`);
-        const responseData: unknown = await response.json();
-        setData(isReportData(responseData) ? responseData : null);
-      } finally {
-        setLoading(false);
-      }
-    };
-    void loadReport();
-  }, [range]);
-
-  const ranges = [
-    { id: 'today', name: 'Today' },
-    { id: 'week', name: 'This Week' },
-    { id: 'month', name: 'This Month' },
-    { id: 'year', name: 'This Year' },
-    { id: 'all', name: 'All Time' },
-  ];
-
-  const netPosition = (data?.currentCash || 0) + (data?.customerDue || 0) - (data?.supplierDue || 0);
-
-  const reportCards = [
-    { name: "Total Sales", value: data?.rangeSales, icon: TrendingUp, color: "text-green-600", bg: "bg-green-100" },
-    { name: "Total Purchase", value: data?.rangePurchase, icon: IndianRupee, color: "text-purple-600", bg: "bg-purple-100" },
-    { name: "Estimated Profit", value: data?.rangeProfit, icon: BarChart3, color: "text-emerald-600", bg: "bg-emerald-100" },
-  ];
-
-  const overallCards = [
-    { name: "Customer Due", value: data?.customerDue, color: "text-orange-600" },
-    { name: "Supplier Due", value: data?.supplierDue, color: "text-red-600" },
-    { name: "Cash Available", value: data?.currentCash, color: "text-blue-600" },
-    { name: "Net Position", value: netPosition, color: netPosition >= 0 ? "text-green-600" : "text-red-600" },
+  const lines: { label: string; value: number; kind?: "sub" | "total" | "minus"; note?: string; prev?: number; invert?: boolean }[] = [
+    { label: "Sales (incl. GST)", value: s.salesTotal, note: `${s.salesCount} bills`, prev: prev.salesTotal },
+    { label: "GST collected", value: s.tax, kind: "minus", note: "Goes to the government, not yours" },
+    { label: "Sales without GST", value: s.revenue, kind: "sub", note: s.discount > 0 ? `after ${m(s.discount)} bill discounts` : undefined, prev: prev.revenue },
+    { label: "Cost of items sold", value: s.cogs, kind: "minus", note: "What you paid for the items you sold" },
+    { label: "Profit before expenses", value: s.grossProfit, kind: "sub", note: `margin ${formatPercent(s.grossMargin)}`, prev: prev.grossProfit },
+    { label: "Expenses", value: s.expenses, kind: "minus", note: `${s.expensesCount} entries`, prev: prev.expenses, invert: true },
+    { label: "Stock loss", value: s.stockLoss, kind: "minus", note: "Damaged, expired or missing items" },
+    { label: "Your profit", value: s.netProfit, kind: "total", note: `margin ${formatPercent(s.netMargin)}`, prev: prev.netProfit },
   ];
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <h2 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
-          <BarChart3 className="h-6 w-6 text-blue-600" />
-          Business Reports
-        </h2>
-        
-        <div className="flex bg-white rounded-lg p-1 shadow-sm border border-gray-200">
-          {ranges.map(r => (
-            <button
-              key={r.id}
-              onClick={() => setRange(r.id)}
-              className={`px-4 py-2 text-sm font-medium rounded-md transition-colors ${
-                range === r.id ? 'bg-blue-50 text-blue-700' : 'text-gray-600 hover:text-gray-900 hover:bg-gray-50'
-              }`}
-            >
-              {r.name}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {loading ? (
-        <div className="flex h-64 items-center justify-center">
-          <div className="h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent"></div>
-        </div>
-      ) : (
-        <div className="space-y-8">
-          <div>
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">Period Metrics ({ranges.find(r => r.id === range)?.name})</h3>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              {reportCards.map((stat, idx) => (
-                <motion.div
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: idx * 0.1 }}
-                  key={stat.name}
-                  className="rounded-2xl bg-white p-6 shadow-sm border border-gray-100"
+    <>
+      <PageHeader title="Profit report" subtitle={range.label} />
+      <PageBody className="space-y-4 lg:space-y-6">
+        <RangeTabs current={range.key} basePath="/reports" />
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[400px_1fr] lg:gap-6">
+          <Card className="h-fit">
+            <CardHeader title="Statement" sub={`${range.label}, compared with the period before`} />
+            <div className="px-4 pb-4 lg:px-5">
+              {lines.map((l) => (
+                <div
+                  key={l.label}
+                  className={cx(
+                    "flex items-start justify-between gap-3 py-2",
+                    l.kind === "sub" && "border-t border-line font-medium",
+                    l.kind === "total" && "mt-1 border-t-2 border-ink pt-3 text-[17px] font-semibold",
+                  )}
                 >
-                  <div className="flex items-center gap-4">
-                    <div className={`rounded-xl p-3 ${stat.bg}`}>
-                      <stat.icon className={`h-6 w-6 ${stat.color}`} />
+                  <div className="min-w-0">
+                    <div className={cx("text-sm", l.kind === "minus" && "text-ink-2", l.kind === "total" && "text-[16px]")}>
+                      {l.kind === "minus" ? "− " : ""}
+                      {l.label}
                     </div>
-                    <div>
-                      <p className="text-sm font-medium text-gray-500">{stat.name}</p>
-                      <p className="text-2xl font-bold text-gray-900 mt-1">₹{stat.value?.toLocaleString() || 0}</p>
-                    </div>
+                    {l.note && <div className="text-[12px] font-normal text-ink-3">{l.note}</div>}
                   </div>
-                </motion.div>
+                  <div className="text-right">
+                    <div className={cx("tabular text-sm", l.kind === "total" && "text-[17px]", l.kind === "total" && l.value < 0 && "text-bad")}>{m(l.value)}</div>
+                    {l.prev != null && <Delta now={l.value} prev={l.prev} invert={l.invert} />}
+                  </div>
+                </div>
               ))}
             </div>
-          </div>
+          </Card>
 
-          <div>
-            <h3 className="text-lg font-semibold text-gray-900 mb-4">Overall Standing</h3>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {overallCards.map((stat, idx) => (
-                <motion.div
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.3 + idx * 0.1 }}
-                  key={stat.name}
-                  className="rounded-2xl bg-white p-6 shadow-sm border border-gray-100"
-                >
-                  <p className="text-sm font-medium text-gray-500">{stat.name}</p>
-                  <p className={`text-2xl font-bold mt-1 ${stat.color}`}>₹{stat.value?.toLocaleString() || 0}</p>
-                </motion.div>
-              ))}
+          <div className="space-y-4 lg:space-y-6">
+            <Card>
+              <CardHeader title="Sales and profit" sub={range.label} />
+              <div className="px-3 pb-4 lg:px-5">
+                <SalesChart data={series} height={260} />
+              </div>
+            </Card>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:gap-6">
+              <Card>
+                <CardHeader title="Selling most" />
+                <div className="px-4 pb-4 lg:px-5">
+                  <BarList
+                    rows={byRevenue.map((t) => ({
+                      key: t.productId ?? t.name,
+                      label: t.productId ? <Link href={`/inventory/${t.productId}`} className="hover:underline">{t.name}</Link> : t.name,
+                      value: t.revenue,
+                      sub: formatQty(t.qty, t.unit),
+                    }))}
+                    empty="No sales in this period"
+                  />
+                </div>
+              </Card>
+              <Card>
+                <CardHeader title="Earning most" />
+                <div className="px-4 pb-4 lg:px-5">
+                  <BarList
+                    rows={byProfit
+                      .filter((t) => t.profit > 0)
+                      .map((t) => ({
+                        key: t.productId ?? t.name,
+                        label: t.productId ? <Link href={`/inventory/${t.productId}`} className="hover:underline">{t.name}</Link> : t.name,
+                        value: t.profit,
+                        sub: t.revenue > 0 ? formatPercent((t.profit / t.revenue) * 100, 0) : undefined,
+                      }))}
+                    empty="No profit data in this period"
+                  />
+                </div>
+              </Card>
             </div>
+            <Card>
+              <CardHeader title="Where the money went" sub="Expenses by category" />
+              <div className="px-4 pb-4 lg:px-5">
+                <BarList rows={expenses.map((e) => ({ key: e.category, label: e.category, value: e.amount }))} empty="No expenses in this period" />
+              </div>
+            </Card>
           </div>
         </div>
-      )}
-    </div>
+      </PageBody>
+    </>
   );
 }

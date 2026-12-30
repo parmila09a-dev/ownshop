@@ -1,60 +1,62 @@
 import type { Metadata, Viewport } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
-import { ClerkProvider } from '@clerk/nextjs'
-import SplashScreen from '@/components/SplashScreen';
-import SWRegister from '@/components/SWRegister';
+import localFont from "next/font/local";
 import "./globals.css";
 
-const geistSans = Geist({
+// Fonts ship with the app (npm packages), so builds never need Google Fonts.
+const geistSans = localFont({
+  src: "../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2",
   variable: "--font-geist-sans",
-  subsets: ["latin"],
+  weight: "100 900",
+  display: "swap",
 });
-
-const geistMono = Geist_Mono({
+const geistMono = localFont({
+  src: "../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2",
   variable: "--font-geist-mono",
-  subsets: ["latin"],
+  weight: "100 900",
+  display: "swap",
 });
-
-export const viewport: Viewport = {
-  themeColor: "#2563eb",
-  width: "device-width",
-  initialScale: 1,
-  maximumScale: 1,
-  userScalable: false,
-};
+// Anek Latin (Ek Type): display face for titles and money. The latin-ext file
+// carries the ₹ sign, so it is loaded as a fallback family right behind it.
+const anek = localFont({
+  src: "../../node_modules/@fontsource-variable/anek-latin/files/anek-latin-latin-standard-normal.woff2",
+  variable: "--font-anek",
+  weight: "100 800",
+  display: "swap",
+  declarations: [{ prop: "font-stretch", value: "75% 125%" }],
+});
+const anekExt = localFont({
+  src: "../../node_modules/@fontsource-variable/anek-latin/files/anek-latin-latin-ext-standard-normal.woff2",
+  variable: "--font-anek-ext",
+  weight: "100 800",
+  display: "swap",
+  declarations: [{ prop: "font-stretch", value: "75% 125%" }],
+});
 
 export const metadata: Metadata = {
-  title: "OwnShop - Business Management",
-  description: "A secure Progressive Web App for retail business management.",
-  manifest: "/manifest.json",
-  appleWebApp: {
-    capable: true,
-    statusBarStyle: "default",
-    title: "OwnShop",
-  },
-  icons: {
-    icon: "/icon.svg",
-    apple: "/icon-192.png",
-  },
+  title: { default: "OwnShop", template: "%s | OwnShop" },
+  description: "Run your whole shop — billing, stock, udhaar, expenses and profit — in one place.",
+  applicationName: "OwnShop",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: { capable: true, title: "OwnShop", statusBarStyle: "default" },
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f2f5f3" },
+    { media: "(prefers-color-scheme: dark)", color: "#0c0f0e" },
+  ],
+};
+
+export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <ClerkProvider>
-      <html
-        lang="en"
-        className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
-      >
-        <body className="min-h-full flex flex-col bg-gray-50 text-gray-900">
-          <SWRegister />
-          <SplashScreen />
-          {children}
-        </body>
-      </html>
-    </ClerkProvider>
+    <html
+      lang="en"
+      className={`${geistSans.variable} ${geistMono.variable} ${anek.variable} ${anekExt.variable} h-full antialiased`}
+    >
+      <body className="min-h-full">{children}</body>
+    </html>
   );
 }

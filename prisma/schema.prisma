@@ -1,209 +1,517 @@
+// OwnShop data model.
+// Money is Decimal(14,2), quantities are Decimal(14,3) so loose goods (kg, litre) work.
+// Every business record is scoped by shopId; one owner can hold many shops.
+
 generator client {
-  provider = "prisma-client-js"
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
 }
 
 datasource db {
-  provider = "mongodb"
-  url      = env("DATABASE_URL")
+  provider = "postgresql"
 }
+
+// ───────────── Accounts & shops ─────────────
 
 model User {
-  id        String   @id @map("_id")
-  role      Role     @default(EMPLOYEE)
+  id           String       @id @default(cuid())
+  name         String
+  loginId      String       @unique // "Shop ID": what the owner types to log in (lowercase)
+  phone        String       @unique // for password reset by SMS and support calls
+  email        String?      @unique
+  passwordHash String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  sessions     Session[]
+  resets       PasswordReset[]
+  memberships  ShopMember[]
+  ownedShops   Shop[]       @relation("ShopOwner")
+}
+
+model Session {
+  id        String   @id // sha256 of the cookie token
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  shopId    String?  // active shop for this session
+  expiresAt DateTime
   createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// Every login try, for the "too many attempts" lock. Rows older than 7 days are pruned.
+model LoginAttempt {
+  id        String   @id @default(cuid())
+  key       String // normalised phone or email that was typed
+  ip        String?
+  success   Boolean
+  createdAt DateTime @default(now())
+
+  @@index([key, createdAt])
+  @@index([ip, createdAt])
+}
+
+// A 6-digit code sent by SMS to reset a forgotten password.
+model PasswordReset {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String
+  tries     Int      @default(0)
+  usedAt    DateTime?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+enum MemberRole {
+  OWNER
+  MANAGER
+  CASHIER
+  STAFF
+}
+
+model ShopMember {
+  id        String     @id @default(cuid())
+  shopId    String
+  shop      Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      MemberRole @default(STAFF)
+  active    Boolean    @default(true)
+  createdAt DateTime   @default(now())
+
+  @@unique([shopId, userId])
+}
+
+model Shop {
+  id              String   @id @default(cuid())
+  ownerId         String
+  owner           User     @relation("ShopOwner", fields: [ownerId], references: [id])
+  name            String
+  businessType    String?
+  phone           String?
+  email           String?
+  address         String?
+  city            String?
+  state           String?
+  pincode         String?
+  gstin           String?
+  logoUrl         String?
+  logoVersion     Int      @default(0) // 0 = no uploaded logo; bumped on every upload
+  currency        String   @default("INR")
+  timezone        String   @default("Asia/Kolkata")
+  simpleMode      Boolean  @default(true) // hide GST/HSN/SKU/reports until switched off
+  pricesIncludeTax Boolean @default(false)
+  invoicePrefix   String   @default("INV-")
+  nextInvoiceNo   Int      @default(1)
+  invoiceTerms    String?
+  invoiceFooter   String?  @default("Thank you for shopping with us!")
+  billDiscountPercent Decimal @default(0) @db.Decimal(5, 2) // applied to every new bill; can be changed per bill
+  // Subscription: services the owner chose, the free trial, and what is paid for.
+  services        String[] @default(["bills", "items", "udhaar", "expenses"])
+  paidServices    String[] @default([])
+  trialEndsAt     DateTime @default(now())
+  paidUntil       DateTime?
+  suspendedAt     DateTime? // set by a platform admin: the shop cannot use any service
+  suspendReason   String?
+  upiId           String?
+  lowStockDefault Decimal  @default(5) @db.Decimal(14, 3)
+  expiryAlertDays Int      @default(30)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  members        ShopMember[]
+  planRequests   PlanRequest[]
+  logo           ShopLogo?
+  categories     Category[]
+  products       Product[]
+  stockMovements StockMovement[]
+  customers      Customer[]
+  suppliers      Supplier[]
+  sales          Sale[]
+  purchases      Purchase[]
+  payments       Payment[]
+  expenses       Expense[]
+  activities     ActivityLog[]
+}
+
+enum PlanRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// "I have paid" from the owner: an admin checks the UPI payment and approves it.
+model PlanRequest {
+  id          String            @id @default(cuid())
+  shopId      String
+  shop        Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  services    String[]
+  months      Int
+  amount      Decimal           @db.Decimal(10, 2)
+  reference   String? // UPI reference number the owner typed
+  status      PlanRequestStatus @default(PENDING)
+  requestedBy String?
+  decidedBy   String? // AdminUser id
+  decidedAt   DateTime?
+  note        String? // admin's note, e.g. why it was rejected
+  createdAt   DateTime          @default(now())
+
+  @@index([status, createdAt])
+  @@index([shopId, createdAt])
+}
+
+// Uploaded shop logo (compressed in the browser), shown on invoices.
+model ShopLogo {
+  shopId    String   @id
+  shop      Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  data      Bytes
+  mime      String
   updatedAt DateTime @updatedAt
 }
 
-enum Role {
-  ADMIN
-  EMPLOYEE
-}
+// ───────────── Inventory ─────────────
 
-model Customer {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId   String
+model Category {
+  id        String    @id @default(cuid())
+  shopId    String
+  shop      Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
   name      String
-  phone     String
-  address   String?
-  bills     Bill[]
-  payments  CustomerPayment[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime  @default(now())
+  products  Product[]
 
-  @@unique([ownerId, phone])
-}
-
-model Supplier {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId   String
-  name      String
-  phone     String
-  address   String?
-  purchases Purchase[]
-  payments  SupplierPayment[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  @@unique([ownerId, phone])
+  @@unique([shopId, name])
 }
 
 model Product {
-  id                   String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId              String
-  name                 String
-  currentPurchasePrice Float    @default(0)
-  currentSellingPrice  Float    @default(0)
-  stockQuantity        Int      @default(0)
-  priceHistory         ProductPriceHistory[]
-  createdAt            DateTime @default(now())
-  updatedAt            DateTime @updatedAt
+  id           String    @id @default(cuid())
+  shopId       String
+  shop         Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  categoryId   String?
+  category     Category? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  name         String
+  sku          String?
+  barcode      String?
+  hsn          String?
+  unit         String    @default("pcs")
+  size         String? // clothing & footwear: S, M, L, 8, 9 …
+  color        String? // clothing & footwear
+  costPrice    Decimal   @default(0) @db.Decimal(14, 2) // weighted-average cost
+  sellingPrice Decimal   @default(0) @db.Decimal(14, 2)
+  mrp          Decimal?  @db.Decimal(14, 2)
+  taxRate      Decimal   @default(0) @db.Decimal(5, 2) // GST %
+  stock        Decimal   @default(0) @db.Decimal(14, 3)
+  lowStockAt   Decimal?  @db.Decimal(14, 3) // null = shop default
+  expiryDate   DateTime? @db.Date
+  imageVersion Int       @default(0) // 0 = no photo; bumped on every new photo
+  trackStock   Boolean   @default(true) // false = added while billing; stock is not counted until Stock in
+  isActive     Boolean   @default(true)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 
-  @@unique([ownerId, name])
+  image         ProductImage?
+  movements     StockMovement[]
+  saleItems     SaleItem[]
+  purchaseItems PurchaseItem[]
+
+  @@unique([shopId, sku])
+  @@unique([shopId, barcode])
+  @@index([shopId, name])
 }
 
-model ProductPriceHistory {
-  id         String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId    String
-  productId  String   @db.ObjectId
-  product    Product  @relation(fields: [productId], references: [id])
-  price      Float
-  date       DateTime @default(now())
-  purchaseId String?  @db.ObjectId 
-  createdAt  DateTime @default(now())
+// Small compressed photo (≈20–40 KB), kept apart so product queries stay light.
+model ProductImage {
+  productId String   @id
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  data      Bytes
+  mime      String
+  updatedAt DateTime @updatedAt
 }
 
-model Bill {
-  id            String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId       String
-  invoiceNumber String
-  date          DateTime @default(now())
-  customerId    String   @db.ObjectId
-  customer      Customer @relation(fields: [customerId], references: [id])
-  items         BillItem[]
-  totalAmount   Float
-  totalProfit   Float    @default(0)
-  discount      Float    @default(0)
-  paidAmount    Float
-  dueAmount     Float
-  status        BillStatus
-  payments      CustomerPayment[]
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-
-  @@unique([ownerId, invoiceNumber])
+enum StockMovementType {
+  OPENING
+  PURCHASE
+  SALE
+  SALE_RETURN
+  PURCHASE_RETURN
+  ADJUSTMENT_IN
+  ADJUSTMENT_OUT
+  DAMAGED
+  EXPIRED
 }
 
-type BillItem {
-  productName  String
-  quantity     Int
-  rate         Float
-  total        Float
-  purchaseRate Float?
-  profit       Float?
+model StockMovement {
+  id         String            @id @default(cuid())
+  shopId     String
+  shop       Shop              @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  type       StockMovementType
+  quantity   Decimal           @db.Decimal(14, 3) // signed: + in, - out
+  unitCost   Decimal           @db.Decimal(14, 2) // cost at the time, for valuing losses
+  balance    Decimal           @db.Decimal(14, 3) // stock after this movement
+  saleId     String?
+  purchaseId String?
+  note       String?
+  userId     String?
+  createdAt  DateTime          @default(now())
+
+  @@index([shopId, productId, createdAt])
+  @@index([shopId, type, createdAt])
 }
 
-enum BillStatus {
+// ───────────── Parties ─────────────
+
+model Customer {
+  id             String    @id @default(cuid())
+  shopId         String
+  shop           Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  name           String
+  phone          String?
+  email          String?
+  address        String?
+  gstin          String?
+  openingBalance Decimal   @default(0) @db.Decimal(14, 2) // + means customer owes us
+  creditLimit    Decimal?  @db.Decimal(14, 2)
+  notes          String?
+  shareToken     String?   @unique // public "pay your udhaar" page, created on first reminder
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  sales          Sale[]
+  payments       Payment[]
+
+  @@unique([shopId, phone])
+  @@index([shopId, name])
+}
+
+model Supplier {
+  id             String     @id @default(cuid())
+  shopId         String
+  shop           Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  name           String
+  phone          String?
+  email          String?
+  address        String?
+  gstin          String?
+  openingBalance Decimal    @default(0) @db.Decimal(14, 2) // + means we owe the supplier
+  notes          String?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  purchases      Purchase[]
+  payments       Payment[]
+
+  @@unique([shopId, phone])
+  @@index([shopId, name])
+}
+
+// ───────────── Sales & purchases ─────────────
+
+enum PayStatus {
   PAID
   PARTIAL
   UNPAID
 }
 
+enum PaymentMethod {
+  CASH
+  UPI
+  CARD
+  BANK
+  CHEQUE
+  OTHER
+}
+
+model Sale {
+  id            String     @id @default(cuid())
+  shopId        String
+  shop          Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  invoiceNo     String
+  date          DateTime   @default(now())
+  customerId    String?
+  customer      Customer?  @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName  String?    // walk-in name snapshot
+  customerPhone String?
+  subtotal      Decimal    @db.Decimal(14, 2) // taxable value after item discounts
+  discount      Decimal    @default(0) @db.Decimal(14, 2) // bill-level discount
+  taxTotal      Decimal    @default(0) @db.Decimal(14, 2)
+  roundOff      Decimal    @default(0) @db.Decimal(14, 2)
+  total         Decimal    @db.Decimal(14, 2)
+  paid          Decimal    @default(0) @db.Decimal(14, 2)
+  due           Decimal    @default(0) @db.Decimal(14, 2)
+  status        PayStatus
+  cogs          Decimal    @default(0) @db.Decimal(14, 2)
+  notes         String?
+  shareToken    String     @unique // public invoice link
+  createdById   String?
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  items         SaleItem[]
+  payments      Payment[]
+
+  @@unique([shopId, invoiceNo])
+  @@index([shopId, date])
+  @@index([shopId, customerId])
+}
+
+model SaleItem {
+  id        String   @id @default(cuid())
+  saleId    String
+  sale      Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  name      String
+  unit      String
+  hsn       String?
+  quantity  Decimal  @db.Decimal(14, 3)
+  rate      Decimal  @db.Decimal(14, 2) // price per unit as entered
+  discount  Decimal  @default(0) @db.Decimal(14, 2) // line discount amount
+  taxRate   Decimal  @default(0) @db.Decimal(5, 2)
+  taxable   Decimal  @db.Decimal(14, 2)
+  taxAmount Decimal  @default(0) @db.Decimal(14, 2)
+  total     Decimal  @db.Decimal(14, 2)
+  unitCost  Decimal  @default(0) @db.Decimal(14, 2) // cost snapshot for COGS
+}
+
 model Purchase {
-  id            String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId       String
-  date          DateTime @default(now())
-  supplierId    String   @db.ObjectId
-  supplier      Supplier @relation(fields: [supplierId], references: [id])
-  items         PurchaseItem[]
-  totalAmount     Float
-  paidAmount      Float
-  dueAmount       Float
-  invoiceImageUrl String?
-  supplierInvoiceNumber String?
-  confidenceScore Float?
-  payments        SupplierPayment[]
-  createdAt       DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  id         String         @id @default(cuid())
+  shopId     String
+  shop       Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  supplierId String?
+  supplier   Supplier?      @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  billNo     String?
+  date       DateTime       @default(now())
+  subtotal   Decimal        @db.Decimal(14, 2)
+  discount   Decimal        @default(0) @db.Decimal(14, 2)
+  taxTotal   Decimal        @default(0) @db.Decimal(14, 2)
+  total      Decimal        @db.Decimal(14, 2)
+  paid       Decimal        @default(0) @db.Decimal(14, 2)
+  due        Decimal        @default(0) @db.Decimal(14, 2)
+  status     PayStatus
+  notes      String?
+  createdById String?
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
+  items      PurchaseItem[]
+  payments   Payment[]
+
+  @@index([shopId, date])
+  @@index([shopId, supplierId])
 }
 
-type PurchaseItem {
-  productName String
-  quantity    Int
-  rate        Float
-  total       Float
+model PurchaseItem {
+  id         String   @id @default(cuid())
+  purchaseId String
+  purchase   Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  productId  String?
+  product    Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  name       String
+  unit       String
+  quantity   Decimal  @db.Decimal(14, 3)
+  rate       Decimal  @db.Decimal(14, 2) // cost per unit before tax
+  taxRate    Decimal  @default(0) @db.Decimal(5, 2)
+  taxAmount  Decimal  @default(0) @db.Decimal(14, 2)
+  total      Decimal  @db.Decimal(14, 2)
 }
 
-model CustomerPayment {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId   String
-  date      DateTime @default(now())
-  amount    Float
-  customerId String  @db.ObjectId
-  customer  Customer @relation(fields: [customerId], references: [id])
-  billId    String?  @db.ObjectId
-  bill      Bill?    @relation(fields: [billId], references: [id])
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+// ───────────── Money in / out ─────────────
+
+enum PaymentDirection {
+  IN  // received from a customer
+  OUT // paid to a supplier
 }
 
-model SupplierPayment {
-  id         String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId    String
-  date       DateTime @default(now())
-  amount     Float
-  supplierId String   @db.ObjectId
-  supplier   Supplier @relation(fields: [supplierId], references: [id])
-  purchaseId String?  @db.ObjectId
-  purchase   Purchase? @relation(fields: [purchaseId], references: [id])
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+model Payment {
+  id         String           @id @default(cuid())
+  shopId     String
+  shop       Shop             @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  direction  PaymentDirection
+  amount     Decimal          @db.Decimal(14, 2)
+  method     PaymentMethod    @default(CASH)
+  date       DateTime         @default(now())
+  customerId String?
+  customer   Customer?        @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  supplierId String?
+  supplier   Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  saleId     String?          // set when taken at billing time
+  sale       Sale?            @relation(fields: [saleId], references: [id], onDelete: SetNull)
+  purchaseId String?
+  purchase   Purchase?        @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  reference  String?
+  note       String?
+  createdById String?
+  createdAt  DateTime         @default(now())
+
+  @@index([shopId, date])
+  @@index([shopId, customerId])
+  @@index([shopId, supplierId])
+}
+
+model Expense {
+  id          String        @id @default(cuid())
+  shopId      String
+  shop        Shop          @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  category    String
+  amount      Decimal       @db.Decimal(14, 2)
+  method      PaymentMethod @default(CASH)
+  date        DateTime      @default(now())
+  note        String?
+  createdById String?
+  createdAt   DateTime      @default(now())
+
+  @@index([shopId, date])
 }
 
 model ActivityLog {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
-  date      DateTime @default(now())
-  ownerId   String
-  userId    String
-  action    String
-  entity    String
-  entityId  String
-  oldValue  String? 
-  newValue  String? 
+  id        String   @id @default(cuid())
+  shopId    String
+  shop      Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  userId    String?
+  action    String   // e.g. sale.create
+  summary   String
+  entityId  String?
   createdAt DateTime @default(now())
+
+  @@index([shopId, createdAt])
 }
 
-model BusinessMetrics {
-  id           String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId      String   @unique
-  totalSales   Float    @default(0)
-  totalPurchase Float   @default(0)
-  totalProfit  Float    @default(0)
-  totalExpenses Float   @default(0)
-  customerDue  Float    @default(0)
-  supplierDue  Float    @default(0)
-  currentCash  Float    @default(0)
-  updatedAt    DateTime @updatedAt
+// ───────────── Platform admin (you, the OwnShop owner) ─────────────
+// Separate from shop users: own login, own sessions, own audit log.
+
+model AdminUser {
+  id           String         @id @default(cuid())
+  name         String
+  email        String         @unique
+  passwordHash String
+  active       Boolean        @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime       @default(now())
+  sessions     AdminSession[]
+  logs         AdminLog[]
 }
 
-model WholesaleRecord {
-  id            String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId       String
-  date          DateTime @default(now())
-  productName   String
-  quantity      Int
-  wholesaleRate Float
-  totalCost     Float
-  billId        String?  @db.ObjectId
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+model AdminSession {
+  id        String    @id // sha256 of the cookie token
+  adminId   String
+  admin     AdminUser @relation(fields: [adminId], references: [id], onDelete: Cascade)
+  ip        String?
+  userAgent String?
+  expiresAt DateTime
+  createdAt DateTime  @default(now())
+
+  @@index([adminId])
 }
 
-model InvoiceCounter {
-  id         String   @id @default(auto()) @map("_id") @db.ObjectId
-  ownerId    String
-  year       Int
-  nextNumber Int      @default(0)
-  updatedAt  DateTime @updatedAt
+model AdminLog {
+  id        String     @id @default(cuid())
+  adminId   String?
+  admin     AdminUser? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  action    String
+  summary   String
+  shopId    String?
+  createdAt DateTime   @default(now())
 
-  @@unique([ownerId, year])
+  @@index([createdAt])
+  @@index([shopId, createdAt])
 }

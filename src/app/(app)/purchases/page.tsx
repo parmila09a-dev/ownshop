@@ -1,209 +1,155 @@
-'use client';
+import Link from "next/link";
+import { ChevronRight, Plus, ShoppingCart } from "lucide-react";
+import type { Prisma } from "@/generated/prisma/client";
+import { can, requireShop } from "@/lib/auth";
+import { db } from "@/lib/db";
+import { formatDate, resolveRange } from "@/lib/dates";
+import { formatMoney, num } from "@/lib/money";
+import { PageBody, PageHeader } from "@/components/shell/PageHeader";
+import { RangeTabs } from "@/components/RangeTabs";
+import { SearchBox } from "@/components/SearchBox";
+import { PAGE_SIZE, Pager, pageFrom } from "@/components/Pager";
+import { Card, EmptyState, Figures, LinkButton, StatusBadge } from "@/components/ui";
 
-import { useState, useEffect } from 'react';
-import { useForm, useFieldArray, useWatch } from 'react-hook-form';
-import { zodResolver } from '@hookform/resolvers/zod';
-import { z } from 'zod';
-import { Plus, Trash2, ShoppingCart, Camera } from 'lucide-react';
-import { motion } from 'framer-motion';
-import Link from 'next/link';
+export const metadata = { title: "Stock in" };
 
-const purchaseItemSchema = z.object({
-  productName: z.string().min(1, "Product name is required"),
-  quantity: z.number().min(1),
-  rate: z.number().min(0),
-});
-
-const purchaseSchema = z.object({
-  supplierId: z.string().min(1, "Supplier is required"),
-  items: z.array(purchaseItemSchema).min(1, "At least one item is required"),
-  paidAmount: z.number().min(0),
-});
-
-type PurchaseForm = z.infer<typeof purchaseSchema>;
-type SupplierOption = { id: string; name: string; phone: string };
-
-function isSupplierOption(value: unknown): value is SupplierOption {
-  return typeof value === 'object' && value !== null &&
-    typeof (value as SupplierOption).id === 'string' &&
-    typeof (value as SupplierOption).name === 'string' &&
-    typeof (value as SupplierOption).phone === 'string';
-}
-
-export default function Purchases() {
-  const [loading, setLoading] = useState(false);
-  const [success, setSuccess] = useState(false);
-  const [suppliers, setSuppliers] = useState<SupplierOption[]>([]);
-
-  useEffect(() => {
-    fetch('/api/suppliers')
-      .then((res) => res.json() as Promise<unknown>)
-      .then((data) => setSuppliers(Array.isArray(data) ? data.filter(isSupplierOption) : []))
-      .catch(() => {});
-  }, []);
-
-  const { register, control, handleSubmit, reset, formState: { errors } } = useForm<PurchaseForm>({
-    resolver: zodResolver(purchaseSchema),
-    defaultValues: {
-      supplierId: '',
-      items: [{ productName: '', quantity: 1, rate: 0 }],
-      paidAmount: 0
-    }
-  });
-
-  const { fields, append, remove } = useFieldArray({ control, name: "items" });
-
-  const watchItems = useWatch({ control, name: 'items' }) ?? [];
-  const watchPaid = useWatch({ control, name: 'paidAmount' }) ?? 0;
-
-  const totalAmount = watchItems.reduce((acc, item) => acc + ((item.quantity || 0) * (item.rate || 0)), 0);
-  const dueAmount = totalAmount - watchPaid;
-
-  const onSubmit = async (data: PurchaseForm) => {
-    setLoading(true);
-    
-    const res = await fetch('/api/purchases', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data)
-    });
-
-    if (res.ok) {
-      setSuccess(true);
-      reset();
-      setTimeout(() => setSuccess(false), 3000);
-    } else {
-      const errData = await res.json().catch(() => ({}));
-      alert(`Failed to add purchase: ${errData.error || 'Unknown error'}`);
-    }
-    setLoading(false);
+export default async function PurchasesPage({ searchParams }: PageProps<"/purchases">) {
+  const { shop, role } = await requireShop();
+  const sp = await searchParams;
+  const tz = shop.timezone;
+  const range = resolveRange(tz, typeof sp.range === "string" ? sp.range : undefined, undefined, "30d");
+  const q = typeof sp.q === "string" ? sp.q.trim() : "";
+  const page = pageFrom(sp);
+  const where: Prisma.PurchaseWhereInput = {
+    shopId: shop.id,
+    date: { gte: range.from, lt: range.to },
+    ...(q
+      ? {
+          OR: [
+            { billNo: { contains: q, mode: "insensitive" } },
+            { supplier: { name: { contains: q, mode: "insensitive" } } },
+            { items: { some: { name: { contains: q, mode: "insensitive" } } } },
+          ],
+        }
+      : {}),
   };
+  const [rows, count, agg] = await Promise.all([
+    db.purchase.findMany({
+      where,
+      orderBy: { date: "desc" },
+      skip: (page - 1) * PAGE_SIZE,
+      take: PAGE_SIZE,
+      include: { supplier: { select: { name: true } }, _count: { select: { items: true } } },
+    }),
+    db.purchase.count({ where }),
+    db.purchase.aggregate({ where, _sum: { total: true, paid: true, due: true } }),
+  ]);
+  const canManage = can(role, "purchases.manage");
 
   return (
-    <div className="max-w-4xl mx-auto space-y-6">
-      <div className="flex items-center justify-between">
-        <h2 className="text-2xl font-bold text-gray-900 flex items-center gap-2">
-          <ShoppingCart className="h-6 w-6 text-purple-600" />
-          Add Purchase
-        </h2>
-        <Link
-          href="/purchases/scan"
-          className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-xl font-medium hover:from-blue-700 hover:to-indigo-700 transition-all shadow-sm"
-        >
-          <Camera className="w-4 h-4" />
-          <span className="hidden sm:inline">Smart Scan</span>
-        </Link>
-      </div>
-
-      {success && (
-        <div className="rounded-lg bg-green-50 p-4 border border-green-200">
-          <p className="text-sm font-medium text-green-800">Purchase added successfully!</p>
-        </div>
-      )}
-
-      <div className="rounded-2xl bg-white shadow-sm border border-gray-100 p-6">
-        <form onSubmit={handleSubmit(onSubmit)} className="space-y-8">
-          
-          <div className="space-y-4">
-            <h3 className="text-lg font-semibold text-gray-900 border-b pb-2">Supplier Details</h3>
-            <div className="max-w-md">
-              <label className="block text-sm font-medium text-gray-700 mb-1">Select Supplier</label>
-              <select {...register('supplierId')} className="w-full rounded-lg border-gray-300 border px-3 py-2 focus:border-purple-500 focus:ring-purple-500 bg-white">
-                <option value="">-- Select Supplier --</option>
-                {suppliers.map(s => (
-                  <option key={s.id} value={s.id}>{s.name} ({s.phone})</option>
-                ))}
-              </select>
-              {errors.supplierId && <p className="text-red-500 text-xs mt-1">{errors.supplierId.message}</p>}
-            </div>
-          </div>
-
-          <div className="space-y-4">
-            <div className="flex items-center justify-between border-b pb-2">
-              <h3 className="text-lg font-semibold text-gray-900">Products</h3>
-              <button
-                type="button"
-                onClick={() => append({ productName: '', quantity: 1, rate: 0 })}
-                className="text-sm font-medium text-purple-600 hover:text-purple-700 flex items-center gap-1"
-              >
-                <Plus className="h-4 w-4" /> Add Item
-              </button>
-            </div>
-            
-            <div className="space-y-3">
-              <div className="grid grid-cols-12 gap-4 text-sm font-medium text-gray-500 px-2 hidden md:grid">
-                <div className="col-span-5">Product Name</div>
-                <div className="col-span-2">Quantity</div>
-                <div className="col-span-2">Purchase Rate (₹)</div>
-                <div className="col-span-2">Total</div>
-                <div className="col-span-1"></div>
-              </div>
-
-              {fields.map((field, index) => {
-                const qty = watchItems[index]?.quantity || 0;
-                const rate = watchItems[index]?.rate || 0;
-                const total = qty * rate;
-
-                return (
-                  <motion.div initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }} key={field.id} className="grid grid-cols-1 md:grid-cols-12 gap-4 items-center bg-gray-50 p-3 rounded-lg md:bg-transparent md:p-0 md:rounded-none">
-                    <div className="col-span-1 md:col-span-5">
-                      <label className="block text-xs text-gray-500 md:hidden mb-1">Product Name</label>
-                      <input {...register(`items.${index}.productName`)} className="w-full rounded-lg border-gray-300 border px-3 py-2 focus:border-purple-500 focus:ring-purple-500" placeholder="E.g. Cotton Shirt" />
-                      {errors.items?.[index]?.productName && <p className="text-red-500 text-xs mt-1">{errors.items[index]?.productName?.message}</p>}
+    <>
+      <PageHeader
+        title="Stock in"
+        subtitle={`Stock you bought, ${range.label.toLowerCase()}`}
+        back="/more"
+        mobileActions={
+          canManage && (
+            <Link href="/purchases/new" className="grid size-10 place-items-center rounded-full text-brand" aria-label="Add stock in">
+              <Plus className="size-6" />
+            </Link>
+          )
+        }
+        actions={
+          canManage && (
+            <LinkButton href="/purchases/new">
+              <Plus className="size-4" /> Stock in
+            </LinkButton>
+          )
+        }
+      />
+      <PageBody className="space-y-4">
+        <RangeTabs current={range.key} basePath="/purchases" keys={["today", "7d", "30d", "month", "lastmonth"]} />
+        <Figures
+          items={[
+            { label: "Bought", value: formatMoney(num(agg._sum.total), "INR", { decimals: false }), sub: `${count} bills` },
+            { label: "Paid", value: formatMoney(num(agg._sum.paid), "INR", { decimals: false }) },
+            { label: "You still owe", value: formatMoney(num(agg._sum.due), "INR", { decimals: false }), tone: num(agg._sum.due) > 0 ? "bad" : undefined },
+          ]}
+        />
+        <SearchBox placeholder="Search supplier, bill no. or item" className="lg:w-80" />
+        {rows.length === 0 ? (
+          <Card>
+            <EmptyState
+              icon={<ShoppingCart className="size-5" />}
+              title={q ? "Nothing matches" : "No stock in for this period"}
+              body="Write down stock you buy. Your item stock and what you owe update by themselves."
+              action={
+                canManage && (
+                  <LinkButton href="/purchases/new" size="sm">
+                    <Plus className="size-4" /> Stock in
+                  </LinkButton>
+                )
+              }
+            />
+          </Card>
+        ) : (
+          <>
+            <Card className="divide-y divide-line lg:hidden">
+              {rows.map((p) => (
+                <Link key={p.id} href={`/purchases/${p.id}`} className="flex items-center gap-3 px-4 py-3 active:bg-surface-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[15px] font-medium">{p.supplier?.name ?? "Cash purchase"}</div>
+                    <div className="text-[12px] text-ink-3">
+                      {formatDate(p.date, tz)}
+                      {p.billNo && `, bill ${p.billNo}`}
                     </div>
-                    <div className="col-span-1 md:col-span-2">
-                      <label className="block text-xs text-gray-500 md:hidden mb-1">Quantity</label>
-                      <input type="number" {...register(`items.${index}.quantity`, { valueAsNumber: true })} className="w-full rounded-lg border-gray-300 border px-3 py-2 focus:border-purple-500 focus:ring-purple-500" />
-                    </div>
-                    <div className="col-span-1 md:col-span-2">
-                      <label className="block text-xs text-gray-500 md:hidden mb-1">Rate (₹)</label>
-                      <input type="number" {...register(`items.${index}.rate`, { valueAsNumber: true })} className="w-full rounded-lg border-gray-300 border px-3 py-2 focus:border-purple-500 focus:ring-purple-500" />
-                    </div>
-                    <div className="col-span-1 md:col-span-2 pt-2 md:pt-0 font-medium text-gray-900">
-                      <span className="md:hidden text-xs text-gray-500 font-normal mr-2">Total:</span>
-                      ₹{total.toLocaleString()}
-                    </div>
-                    <div className="col-span-1 flex justify-end md:justify-center">
-                      <button type="button" onClick={() => remove(index)} className="text-red-500 hover:text-red-700 p-2 bg-red-50 rounded-lg hover:bg-red-100 transition-colors">
-                        <Trash2 className="h-4 w-4" />
-                      </button>
-                    </div>
-                  </motion.div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="border-t pt-6">
-            <div className="w-full md:w-1/2 ml-auto space-y-4">
-              <div className="flex justify-between items-center text-gray-600">
-                <span>Total Amount</span>
-                <span className="font-medium text-gray-900">₹{totalAmount.toLocaleString()}</span>
-              </div>
-              <div className="flex justify-between items-center text-gray-600">
-                <span>Paid Amount (₹)</span>
-                <input type="number" {...register('paidAmount', { valueAsNumber: true })} className="w-32 rounded-lg border-gray-300 border px-3 py-1 text-right focus:border-purple-500 focus:ring-purple-500" />
-              </div>
-              <div className="flex justify-between items-center border-t pt-4">
-                <span className="text-lg font-bold text-gray-900">Due Amount</span>
-                <span className={`text-xl font-bold ${dueAmount > 0 ? 'text-red-600' : 'text-green-600'}`}>
-                  ₹{dueAmount.toLocaleString()}
-                </span>
-              </div>
-            </div>
-          </div>
-
-          <div className="border-t pt-6 flex justify-end">
-            <button
-              type="submit"
-              disabled={loading}
-              className="rounded-lg bg-purple-600 px-8 py-3 text-sm font-bold text-white hover:bg-purple-700 transition-colors shadow-sm disabled:opacity-50"
-            >
-              {loading ? 'Processing...' : 'Save Purchase'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="tabular text-[15px] font-semibold">{formatMoney(num(p.total))}</div>
+                    {num(p.due) > 0 ? <div className="tabular text-[12px] text-bad">Due {formatMoney(num(p.due))}</div> : <div className="text-[12px] text-good">Paid</div>}
+                  </div>
+                  <ChevronRight className="size-4 text-ink-3" />
+                </Link>
+              ))}
+            </Card>
+            <Card className="hidden overflow-hidden lg:block">
+              <table className="w-full text-sm">
+                <thead className="bg-surface-2 text-left text-[12px] font-medium text-ink-3">
+                  <tr>
+                    <th className="px-5 py-3 font-medium">Date</th>
+                    <th className="px-3 py-3 font-medium">Supplier</th>
+                    <th className="px-3 py-3 font-medium">Bill no.</th>
+                    <th className="px-3 py-3 text-right font-medium">Items</th>
+                    <th className="px-3 py-3 text-right font-medium">Total</th>
+                    <th className="px-3 py-3 text-right font-medium">Due</th>
+                    <th className="px-5 py-3 font-medium">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {rows.map((p) => (
+                    <tr key={p.id} className="hover:bg-surface-2">
+                      <td className="px-5 py-3">
+                        <Link href={`/purchases/${p.id}`} className="font-medium hover:text-brand">
+                          {formatDate(p.date, tz)}
+                        </Link>
+                      </td>
+                      <td className="px-3 py-3">{p.supplier?.name ?? <span className="text-ink-3">Cash purchase</span>}</td>
+                      <td className="px-3 py-3 text-ink-2">{p.billNo ?? "—"}</td>
+                      <td className="tabular px-3 py-3 text-right text-ink-2">{p._count.items}</td>
+                      <td className="tabular px-3 py-3 text-right font-medium">{formatMoney(num(p.total))}</td>
+                      <td className={`tabular px-3 py-3 text-right ${num(p.due) > 0 ? "text-bad" : "text-ink-3"}`}>{num(p.due) > 0 ? formatMoney(num(p.due)) : "—"}</td>
+                      <td className="px-5 py-3">
+                        <StatusBadge status={p.status} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </Card>
+            <Pager basePath="/purchases" params={sp} page={page} total={count} />
+          </>
+        )}
+      </PageBody>
+    </>
   );
 }
